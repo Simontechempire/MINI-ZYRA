@@ -14,7 +14,6 @@ const path = require('path');
 const config = require('../config');
 const { handleMessage } = require('./handler');
 
-
 const activeSockets = {};
 const sessionsDir = path.join(__dirname, '..', 'sessions');
 fs.ensureDirSync(sessionsDir);
@@ -86,8 +85,6 @@ async function startBot(number) {
     // Socket still alive? Don't kill, just wait
     if (old.ws && old.ws.readyState !== 3) {
       if (lock.inProgress) return { success: false, message: 'Code already generating, wait 5 sec and refresh' };
-      // Socket alive but code expired - let old socket continue, don't end it
-      // Fall through to reuse it below by returning wait
       return { success: false, message: 'Code expired, wait 5 sec and try again - do not spam refresh' };
     }
     try { old.end(); } catch {}
@@ -116,7 +113,8 @@ async function startBot(number) {
     version,
     logger: pino({ level: 'silent' }),
     printQRInTerminal: false,
-    browser: Browsers.macOS('Safari'),
+    // FIX 2: Safari = 405, Chrome = works
+    browser: Browsers.ubuntu('Chrome'),
     auth: {
       creds: state.creds,
       keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' }))
@@ -160,7 +158,12 @@ async function startBot(number) {
       sock.pairingCode = null;
       const code = lastDisconnect?.error?.output?.statusCode;
       console.log(`[KNIGHT ${clean}] Closed:`, code);
-      // FIX: Only delete on real logout 401, NOT 440/405/515
+      // FIX 3: Don't auto-reconnect while pairing - this caused 405 loop + Connection Closed
+      if (!state.creds.registered) {
+        console.log(`[KNIGHT ${clean}] Pairing socket closed, NOT auto-reconnecting - get new code`);
+        return;
+      }
+      // Only for already-connected bots
       if (code === DisconnectReason.loggedOut || code === 401) {
         await fs.remove(sessionPath).catch(() => {});
         console.log(`[KNIGHT ${clean}] Logged out - session cleared, get new code`);
