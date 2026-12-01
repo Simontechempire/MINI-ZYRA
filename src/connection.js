@@ -10,6 +10,7 @@ const {
   useMultiFileAuthState, 
   DisconnectReason, 
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   Browsers 
 } = require('@whiskeysockets/baileys');
@@ -89,11 +90,9 @@ async function startBot(number) {
     if (old.user) {
       return { success: true, message: 'Already connected', code: null, alreadyConnected: true };
     }
-    // Still pairing - return fresh code, don't kill
     if (lock.lastCode && Date.now() - lock.lastTime < 15000) {
       return { success: true, code: lock.lastCode, message: 'Use this same code, no refresh' };
     }
-    // Socket still alive - don't kill, just wait
     if (old.ws && old.ws.readyState !== 3) {
       if (lock.inProgress) return { success: false, message: 'Code already generating, wait 5 sec and refresh' };
       return { success: false, message: 'Code expired, wait 5 sec and try again - do not spam refresh' };
@@ -114,19 +113,25 @@ async function startBot(number) {
   const sessionSettings = loadSessionSettings(clean);
   const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
 
-  // FIXED: Old fallback 2,3000,0 = 405
-  let version = [2, 3000, 1013];
-  try {
-    const v = await fetchLatestBaileysVersion();
-    version = v.version;
-  } catch {}
+  // FIXED 405: Don't use stale [2,3000,0]. fetchLatestBaileysVersion never throws,
+  // it returns old version with isLatest:false. Must check isLatest + try WaWeb first.
+  let version;
+  for (const fetchIt of [fetchLatestWaWebVersion, fetchLatestBaileysVersion]) {
+    try {
+      const r = await fetchIt();
+      if (r && r.isLatest) { version = r.version; break; }
+    } catch {}
+  }
+  // If both failed, version stays undefined - Baileys uses its own bundled default.
+  // Never fallback to [2,3000,0] / [2,3000,1013] - that is what causes 405.
 
   const sock = makeWASocket({
-    version,
+    // FIXED 405: Only pass version if we got a fresh one
+    ...(version ? { version } : {}),
     logger: pino({ level: 'silent' }),
     printQRInTerminal: false,
-    // FIXED: Safari = 405, Chrome = works
-    browser: Browsers.ubuntu('Chrome'),
+    // FIXED 405: Safari = rejected, MacOS Chrome = accepted
+    browser: Browsers.macOS('Chrome'),
     auth: {
       creds: state.creds,
       keys: makeCacheableSignalKeyStore(state.keys, pino({ level: 'silent' }))
@@ -150,7 +155,6 @@ async function startBot(number) {
     const { connection, lastDisconnect } = u;
     if (connection === 'open') {
       await sock.sendPresenceUpdate('available').catch(()=>{});
-      // FIXED: Clear old interval, don't leak
       if (sock.presenceInterval) clearInterval(sock.presenceInterval);
       sock.presenceInterval = setInterval(() => { sock.sendPresenceUpdate('available').catch(()=>{}); }, 30000);
       console.log(`✅ MINI-ZYRA ONLINE: ${clean} | Owner: ${clean} | Prefix: ${sessionSettings.prefix} | Mode: ${sessionSettings.mode}`);
@@ -175,7 +179,7 @@ async function startBot(number) {
       sock.pairingCode = null;
       const code = lastDisconnect?.error?.output?.statusCode;
       console.log(`[MINI-ZYRA ${clean}] Closed:`, code);
-      // FIXED: Don't auto-reconnect while pairing - causes 405 loop + Connection Closed
+      // FIXED: Don't auto-reconnect while pairing - causes 405 loop
       if (!state.creds.registered) {
         console.log(`[MINI-ZYRA ${clean}] Pairing socket closed, NOT auto-reconnecting - get new code`);
         return;
@@ -222,7 +226,6 @@ async function startBot(number) {
   });
 
   if (!state.creds.registered) {
-    // FIXED: 25000 -> 15000, code expires in ~20 sec, old code reused dead code
     if (lock.lastCode && Date.now() - lock.lastTime < 15000) {
       sock.pairingCode = lock.lastCode;
       return { success: true, code: lock.lastCode, message: 'Use this same code, no refresh' };
@@ -232,7 +235,7 @@ async function startBot(number) {
     }
     lock.inProgress = true;
     try {
-      // FIXED: Don't use fixed 2 sec, wait until socket ready
+      // FIXED: Wait until socket ready, not fixed 2 sec
       for (let i = 0; i < 20; i++) {
         if (sock.ws && sock.ws.readyState === 1) break;
         await new Promise(r => setTimeout(r, 500));
